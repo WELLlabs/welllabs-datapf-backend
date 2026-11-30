@@ -29,6 +29,11 @@ phases:
         set -euo pipefail
         aws batch describe-job-definitions --job-definition-name "$JOB_DEFINITION_NAME" --status ACTIVE \
           --query 'reverse(sort_by(jobDefinitions, &revision))[0]' --output json > latest.json
+        # Re-running the pipeline on the same commit must not add an identical revision.
+        CURRENT_IMAGE="$(python3 -c 'import json; d = json.load(open("latest.json")) or {}; print(d.get("containerProperties", {}).get("image", ""))')"
+        if [[ "$CURRENT_IMAGE" == "$IMAGE" ]]; then
+        echo "Latest revision already uses $IMAGE; no new revision registered."
+        else
         python3 - "$IMAGE" <<'PY'
         import json, sys
         latest = json.load(open("latest.json"))
@@ -58,4 +63,5 @@ phases:
             assert new.get(key) == old.get(key), f"{key} changed"
         print("Verified: new image, all other settings unchanged")
         PY
+        fi
         echo "Batch now uses $IMAGE"
