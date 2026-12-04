@@ -57,6 +57,23 @@ def records():
     return native, row
 
 
+def test_identify_reports_cog_and_skips_conversion(world, monkeypatch):
+    calls, docs = world
+    docs["remote"] = doc(cog=False)
+    seen = {}
+
+    def identify_cog(source, timeout):
+        seen["source"] = source
+        return True
+
+    monkeypatch.setattr("services.conversion.identify_cog", identify_cog)
+    native, row = records()
+    out = cpu._convert_raster(Session(), row, native, "b")
+    assert out["reused_native"] and row.file_key == native.file_key
+    assert calls["download"] == 0 and calls["convert"] == []
+    assert seen["source"].startswith("/vsicurl/https://s3.example/u/lulc_cog.tif?")
+
+
 def test_sound_cog_is_reused_without_download(world):
     calls, docs = world
     docs["remote"] = doc()
@@ -105,8 +122,9 @@ def test_unreadable_raster_raises_a_conversion_error(world):
 
 def test_fix_that_does_not_verify_is_not_published(world):
     calls, docs = world
-    docs["remote"] = doc(gt=LULC_GT, size=(62271, 63818))
-    docs["out"] = doc(gt=LULC_GT, size=(62271, 63818))  # still labelled 4326
+    # No CRS, so a candidate may be written; the output is still the old label.
+    docs["remote"] = doc(gt=LULC_GT, size=(62271, 63818), wkt=None)
+    docs["out"] = doc(gt=LULC_GT, size=(62271, 63818))
     native, row = records()
     cpu._convert_raster(Session(), row, native, "b")
     assert calls["upload"] == []

@@ -344,27 +344,21 @@ class OrganizationController:
         """
         Return list of all organizations (id and name). Uses Redis cache key
         organization:list; on miss loads from DB and caches the response.
-        An empty list is never cached, so the first organisation shows up
-        immediately on a fresh instance.
         """
         try:
             cached = await redis.get(ORGANIZATION_LIST_CACHE_KEY)
             if cached is not None:
                 try:
                     data = json.loads(cached)
-                    if data.get("items"):
-                        self.logger.info(
-                            "Organization list served from Redis cache (key=%s)",
-                            ORGANIZATION_LIST_CACHE_KEY,
-                        )
-                        return JSONResponse(
-                            content=data,
-                            status_code=status.HTTP_200_OK,
-                        )
                     self.logger.info(
-                        "Cached organization list is empty; refetching from database"
+                        "Organization list served from Redis cache (key=%s)",
+                        ORGANIZATION_LIST_CACHE_KEY,
                     )
-                except (json.JSONDecodeError, TypeError, AttributeError) as e:
+                    return JSONResponse(
+                        content=data,
+                        status_code=status.HTTP_200_OK,
+                    )
+                except (json.JSONDecodeError, TypeError) as e:
                     self.logger.warning(
                         "Invalid organization list cache value, refetching: %s", e
                     )
@@ -374,12 +368,6 @@ class OrganizationController:
                 items=[OrganizationListItem(**x) for x in items]
             )
             body = jsonable_encoder(response_data)
-            if not items:
-                self.logger.info("Organization list is empty; skipping Redis cache")
-                return JSONResponse(
-                    content=body,
-                    status_code=status.HTTP_200_OK,
-                )
             ttl = settings.ORGANIZATION_LIST_CACHE_AGE_SECONDS
             cache_value = json.dumps(body)
             try:
@@ -500,12 +488,22 @@ async def add_organization_member(
 async def update_organization(
     org_id: UUID,
     org_data: OrganizationUpdate,
+    current_user: User = Depends(get_current_active_user),
     controller: OrganizationController = Depends(get_organization_controller),
     redis: Redis = Depends(get_redis),
 ):
     """
-    Update an existing organization.
+    Update an existing organization. Superusers and admins of this organization.
     """
+    if not current_user.is_superuser:
+        is_admin = await controller.user_service.check_if_admin_by_id(
+            org_id, current_user.id
+        )
+        if not is_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only organization admins can edit this organization",
+            )
     response = await controller.update_organization(org_id, org_data)
     if response.status_code == status.HTTP_200_OK:
         await invalidate_organization_list_cache(redis)

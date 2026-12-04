@@ -139,16 +139,35 @@ class Settings(BaseSettings):
     AUTO_REMOVE_ORPHANED_UPLOADS: bool = True
     ORPHANED_UPLOAD_EXPIRY_HOURS: int = 24
 
+    # fastapi-audit. Bodies stay off: uploads and dataset responses are large,
+    # and the middleware buffers a captured body in memory. Dataset activity
+    # is stored on the audit row (action, dataset_id, extra_metadata), not as
+    # ORM diffs. Set AUDIT_CONTROL_DB_URL to store logs in a different Postgres
+    # database; otherwise POSTGRES_URL is used.
+    AUDIT_LOG_ANONYMOUS: bool = False
+    AUDIT_CAPTURE_REQUEST_BODY: bool = False
+    AUDIT_CAPTURE_RESPONSE_BODY: bool = False
+    AUDIT_TRUSTED_PROXY_DEPTH: int = 1
+
     AUTO_REMOVE_CONVERTED_FILES: bool = False
     CONVERTED_FILES_EXPIRY_TIME_DAYS: int = 30
     TITILER_BASE_URL: str = ""
-    # Rasters whose CRS is missing or mislabelled are placed with one of these
-    # projections, but only when exactly one of them puts the data inside
-    # RASTER_EXPECTED_REGION (west,south,east,north in degrees). EPSG:7755 is
-    # the India NSF LCC used by NRSC/Bhuvan products.
+    # Used when a raster's coordinate reference system is missing or does
+    # not fit its coordinates. A candidate that puts the coordinates inside
+    # RASTER_EXPECTED_REGION (west,south,east,north in degrees) is preferred;
+    # when several do, the first in this list wins, so the order is the
+    # priority. EPSG:7755 is the India NSF LCC used by NRSC/Bhuvan. UTM 43N
+    # and 44N cover Karnataka and Maharashtra, so they come before the
+    # other zones. The last entry is an India-centred Albers Equal Area
+    # (not in the EPSG registry) used for some all-India rasters. Entries may
+    # be EPSG codes or PROJ strings, separated by commas.
+    # When the raster has empty pixels around its data, the candidates are
+    # ranked by how well they line its outline up with real coastlines
+    # (services/raster_footprint.py), and the order only breaks ties.
     RASTER_CRS_CANDIDATES: str = (
-        "EPSG:7755,EPSG:3857,EPSG:32642,EPSG:32643,EPSG:32644,"
-        "EPSG:32645,EPSG:32646,EPSG:32647"
+        "EPSG:7755,EPSG:3857,EPSG:32643,EPSG:32644,EPSG:32642,"
+        "EPSG:32645,EPSG:32646,EPSG:32647,"
+        "+proj=aea +lat_1=28 +lat_2=12 +lat_0=20 +lon_0=78 +x_0=2000000 +y_0=2000000 +datum=WGS84 +units=m +no_defs"
     )
     RASTER_EXPECTED_REGION: str = "60,-5,105,40"
 

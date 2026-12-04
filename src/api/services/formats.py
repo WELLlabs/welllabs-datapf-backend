@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import mimetypes
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 VIEWER_DOCUMENT = "document"
 VIEWER_TABLE_CHART = "table_chart"
@@ -20,6 +20,25 @@ STATUS_AVAILABLE = "available"
 STATUS_REMOVED = "removed"
 
 VECTOR_FEATURE_LIMIT = 100_000
+# Most vector layers of one GeoPackage converted for the preview.
+MAX_PREVIEW_LAYERS = 25
+
+
+def derived_keys(file_key: Optional[str], layers: Any, native_key: Optional[str]) -> list[str]:
+    """Storage keys of a cloud-optimised copy, never the upload itself.
+
+    Covers ``file_key`` and, for a multi-layer GeoPackage, every layer file.
+    """
+    keys: list[str] = []
+    candidates = [file_key]
+    if isinstance(layers, dict):
+        for layer in layers.get("layers") or []:
+            if isinstance(layer, dict):
+                candidates.append(layer.get("key"))
+    for key in candidates:
+        if key and key != native_key and key not in keys:
+            keys.append(key)
+    return keys
 
 # Geospatial tokens. Supported ones are planned below; the rest stay unsupported.
 _GEO_TOKENS = {
@@ -211,10 +230,15 @@ def plan_for_format(file_format: Optional[str], file_key: Optional[str] = None) 
         return FormatPlan(VIEWER_TABLE_CHART, False, "parquet", "parquet")
     if token == "parquet":
         return FormatPlan(VIEWER_TABLE_CHART, True, "parquet", "none")
-    if token in {"geojson", "geopackage", "geoparquet"}:
-        return FormatPlan(VIEWER_VECTOR_MAP, False, "flatgeobuf", "vector")
-    if token in {"flatgeobuf", "pmtiles"}:
+    if token in {"flatgeobuf", "pmtiles", "geoparquet"}:
+        # Already a cloud-native vector. Served as uploaded.
         return FormatPlan(VIEWER_VECTOR_MAP, True, token, "none")
+    if token in {"geojson"}:
+        return FormatPlan(VIEWER_VECTOR_MAP, False, "flatgeobuf", "vector")
+    if token == "geopackage":
+        # A GeoPackage may hold a raster or vectors. The worker inspects it
+        # and writes a COG or a FlatGeobuf.
+        return FormatPlan(VIEWER_VECTOR_MAP, False, "flatgeobuf", "geopackage")
     if token in {"cog", "geotiff"}:
         # A "cog" label or a "_cog.tif" name is not trusted. Every GeoTIFF is
         # checked; a real COG with sound georeferencing is served as uploaded.
