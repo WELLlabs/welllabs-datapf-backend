@@ -116,8 +116,6 @@ class File(Base):
         nullable=True,
     )
     geography: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    # Test column for the deploy migration flow (20261209_file_test_note).
-    migration_test_note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Relationships
     dataset: Mapped["Dataset"] = relationship(
