@@ -4,9 +4,10 @@
 #
 #   - conversions run on AWS Batch (no conversion worker on EC2)
 #
-# Optional service, switched on by COMPOSE_PROFILES in the backend secret:
+# Optional service, switched on by ENVIRONMENT in the backend secret
+# (scripts/common.sh sets COMPOSE_PROFILES from it):
 #   localdb  PostgreSQL container (dev). Prod leaves it off and uses RDS.
-#   Dev: COMPOSE_PROFILES=localdb    Prod: COMPOSE_PROFILES not set
+#   Dev: ENVIRONMENT=dev -> localdb on    Prod: ENVIRONMENT=prod -> off
 
 services:
   backend:
@@ -14,8 +15,9 @@ services:
       context: ./src/api
       dockerfile: Dockerfile.api
     #expose:
+    # Loopback only: the host Nginx is the single entry point.
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     env_file:
       - ./.env
     networks:
@@ -40,7 +42,7 @@ services:
     networks:
       - appnet
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379" # no auth: never expose beyond the host
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "-e", "QUIT"]
@@ -50,7 +52,7 @@ services:
     networks:
       - appnet
     ports:
-      - "8108:8108"
+      - "127.0.0.1:8108:8108"
     volumes:
       - typesense_data:/data
     command: ["--data-dir", "/data", "--api-key", "${TYPESENSE_API_KEY:-xyz}", "--enable-cors"]
@@ -108,7 +110,7 @@ services:
       VSI_CACHE_SIZE: "536870912"
       TITILER_API_CORS_ORIGINS: "*"
     ports:
-      - "8001:8000"
+      - "127.0.0.1:8001:8000"
     restart: unless-stopped
     networks:
       - appnet

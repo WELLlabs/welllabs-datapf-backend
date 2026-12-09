@@ -51,14 +51,21 @@ aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$BACKEND
   | python3 -c "$TO_ENV" >"$TMP_ENV" \
   || fail "Could not build .env from $BACKEND_ENV_SECRET_ID. Check that the secret has a JSON value and that the EC2 role can read it."
 
-for key in POSTGRES_URL REDIS_URL DOMAIN SECRET S3_BUCKET; do
+for key in ENVIRONMENT POSTGRES_URL REDIS_URL DOMAIN SECRET S3_BUCKET; do
   grep -q "^$key=" "$TMP_ENV" || fail "Secret $BACKEND_ENV_SECRET_ID has no $key."
 done
 
-# The localdb profile (dev Postgres container) needs its own password.
-if grep -Eq "^COMPOSE_PROFILES='([^']*,)?localdb(,[^']*)?'" "$TMP_ENV"; then
+# ENVIRONMENT decides the database: dev = PostgreSQL container, prod = RDS.
+ENV_NAME="$(sed -n "s/^ENVIRONMENT='\(.*\)'$/\1/p" "$TMP_ENV")"
+case "$ENV_NAME" in
+  dev|prod) log "ENVIRONMENT=$ENV_NAME." ;;
+  *) fail "ENVIRONMENT in secret $BACKEND_ENV_SECRET_ID must be dev or prod (got '$ENV_NAME')." ;;
+esac
+
+# The dev Postgres container needs its own password.
+if [ "$ENV_NAME" = "dev" ]; then
   grep -Eq "^POSTGRES_PASSWORD='.+'" "$TMP_ENV" \
-    || fail "COMPOSE_PROFILES has localdb, but the secret has no POSTGRES_PASSWORD."
+    || fail "ENVIRONMENT is dev, but the secret has no POSTGRES_PASSWORD."
 fi
 
 chmod 600 "$TMP_ENV"

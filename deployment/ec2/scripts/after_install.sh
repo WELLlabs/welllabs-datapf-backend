@@ -6,8 +6,9 @@
 # 2. Validate Docker Compose configuration.
 # 3. Pull public service images.
 # 4. Build Backend and Email images locally on EC2.
-# 5. Run Alembic migrations.
+# 5. Dev only: start the PostgreSQL container.
 #
+# Migrations run next, in scripts/migrate.sh (same AfterInstall hook).
 # Existing running containers are NOT restarted in this hook.
 # ApplicationStart handles starting the new release.
 
@@ -36,7 +37,7 @@ compose config --quiet \
 
 log "Pulling public service images."
 
-# No service list: pulls every enabled one (db too when the localdb profile is on).
+# No service list: pulls every enabled one (db too when ENVIRONMENT=dev).
 compose pull --quiet --ignore-buildable \
   || fail "Docker image pull failed."
 
@@ -50,32 +51,15 @@ compose build \
   || fail "Docker image build failed."
 
 # --------------------------------------------------
-# 4. Rollback handling
+# 4. Dev only: start the PostgreSQL container
 # --------------------------------------------------
 
-# A rollback deploys an older application revision.
-# Do not run old migrations against a database that may
-# already have a newer schema.
-
-if is_rollback; then
-  log "Rollback deployment detected. Skipping migrations."
-  exit 0
-fi
-
-# --------------------------------------------------
-# 5. Run Alembic database migrations (new backend image)
-# --------------------------------------------------
-
-# The migration runs with --no-deps, so a local database must already be up.
-if has_profile localdb; then
+# migrate.sh connects to it on 127.0.0.1:5432, so it must be up first.
+# prod uses RDS, which is always running.
+if is_dev; then
   log "Starting the local PostgreSQL container."
   compose up -d --wait db \
     || fail "PostgreSQL container did not become healthy."
 fi
-
-log "Running Alembic database migrations."
-
-compose run --rm --no-deps backend uv run alembic upgrade head \
-  || fail "Alembic migration failed. ApplicationStart will not run."
 
 log "AfterInstall completed successfully."

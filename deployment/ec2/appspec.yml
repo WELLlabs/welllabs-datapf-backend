@@ -5,9 +5,10 @@
 #
 #   BeforeInstall     checks (docker, aws cli, nginx), writes .env from Secrets Manager
 #   (Install)         copy the revision to /opt/data-platform/release
-#   AfterInstall      pull images, build app images, start local DB (dev), migrate
+#   AfterInstall      after_install.sh: pull images, build app images, start local DB (dev)
+#                     migrate.sh: alembic upgrade head on the host with uv (no Docker)
 #   ApplicationStart  docker compose up -d --build
-#   ValidateService   health check must report the new commit
+#   ValidateService   /api/health through Nginx must report "healthy"
 #
 # A failed hook fails the deployment; the deployment group's automatic
 # rollback then redeploys the last successful revision.
@@ -29,11 +30,16 @@ hooks:
     - location: scripts/after_install.sh
       timeout: 3000
       runas: root
+    # First run downloads Python 3.13 and the packages; later runs use the cache.
+    - location: scripts/migrate.sh
+      timeout: 900
+      runas: root
   ApplicationStart:
     - location: scripts/application_start.sh
       timeout: 900
       runas: root
   ValidateService:
     - location: scripts/validate_service.sh
-      timeout: 300
+      # Retry loop worst case is 30 x (10s curl + 5s sleep) = 450s.
+      timeout: 600
       runas: root

@@ -75,6 +75,41 @@ phases:
           echo "RUN_TESTS=false: pytest skipped."
         fi
 
+      # Validate the Alembic migration chain before anything is built.
+      # Only reads the migration files (no database connection); the
+      # migrations themselves run on EC2 in scripts/migrate.sh.
+      - |
+        set -euo pipefail
+
+        cd "$CODEBUILD_SRC_DIR/src/api"
+
+        echo "Validating Alembic configuration..."
+        for path in alembic.ini migrations/env.py migrations/versions; do
+          if [[ ! -e "$path" ]]; then
+            echo "ERROR: src/api/$path is missing."
+            exit 1
+          fi
+        done
+
+        # --frozen: install exactly what uv.lock pins; never rewrite it in CI.
+        echo "Checking Alembic heads..."
+        HEADS="$(uv run --frozen alembic heads)"
+        echo "$HEADS"
+
+        # More than one head means two branches of migrations; upgrade head would fail on EC2.
+        HEAD_COUNT="$(grep -c '(head)' <<<"$HEADS" || true)"
+        if [[ "$HEAD_COUNT" -ne 1 ]]; then
+          echo "ERROR: Expected exactly 1 Alembic head, found $HEAD_COUNT."
+          echo "Fix the down_revision chain (or run 'alembic merge') and commit it."
+          exit 1
+        fi
+
+        # Loads every revision file; fails on a broken or missing down_revision.
+        echo "Alembic migration history:"
+        uv run --frozen alembic history
+
+        echo "Alembic migration validation passed."
+
   build:
     commands:
       # ------------------------------------------------
@@ -154,6 +189,7 @@ phases:
           "scripts/common.sh"
           "scripts/before_install.sh"
           "scripts/after_install.sh"
+          "scripts/migrate.sh"
           "scripts/application_start.sh"
           "scripts/validate_service.sh"
           "deployment/buildspecs/batch-update.yml"

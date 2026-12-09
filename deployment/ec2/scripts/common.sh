@@ -26,16 +26,19 @@ export APP_DIR
 log() { printf '%s [%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "${LIFECYCLE_EVENT:-deploy}" "$*"; }
 fail() { log "ERROR: $*"; exit 1; }
 
-# Shell variables (deploy.env) win over .env for compose interpolation.
-# COMPOSE_PROFILES comes from .env (dev: localdb; prod: unset).
-compose() {
-  COMPOSE_PROFILES="$(read_env_var COMPOSE_PROFILES)" \
-    docker compose -p "$COMPOSE_PROJECT" --env-file "$ENV_FILE" -f "$RELEASE_DIR/docker-compose.yml" "$@"
+# ENVIRONMENT (dev | prod) comes from .env, i.e. the backend secret.
+# dev runs PostgreSQL as a container (Compose profile "localdb"); prod uses RDS.
+is_dev() {
+  [ "$(read_env_var ENVIRONMENT)" = "dev" ]
 }
 
-# True when COMPOSE_PROFILES in .env includes the given profile.
-has_profile() {
-  [[ ",$(read_env_var COMPOSE_PROFILES)," == *",$1,"* ]]
+# Shell variables (deploy.env) win over .env for compose interpolation.
+# COMPOSE_PROFILES is set from ENVIRONMENT, not read from .env.
+compose() {
+  local profiles=""
+  if is_dev; then profiles="localdb"; fi
+  COMPOSE_PROFILES="$profiles" \
+    docker compose -p "$COMPOSE_PROJECT" --env-file "$ENV_FILE" -f "$RELEASE_DIR/docker-compose.yml" "$@"
 }
 
 # Reads KEY from .env without sourcing it.
