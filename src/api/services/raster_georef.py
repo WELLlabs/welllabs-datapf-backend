@@ -10,13 +10,23 @@ those coordinates mean. Uploads get either one wrong in a few common ways:
   coordinates are really in the India NSF Lambert Conformal Conic
   projection (EPSG:7755).
 * The CRS says metres but the coordinates are degrees.
+* The CRS names a projection the coordinates do not fit.
 * There is no geotransform, only ground control points (GCPs).
 * There is no location information at all.
 
-``assess`` turns what the file says into one decision. When the true CRS is
-guessed, it is guessed only if exactly one candidate puts the data inside the
-expected region, so an ambiguous file (for example a UTM file without a zone)
-is reported instead of being drawn in the wrong place.
+``assess`` turns what the file says into one decision. A CRS that fits the
+coordinates is always used as is. When it does not fit, or is missing, the
+map uses a candidate projection so the raster can still be placed:
+
+1. A candidate that puts the data inside the expected region. When several
+   do (a UTM file without a zone fits every zone over India), the first in
+   RASTER_CRS_CANDIDATES wins, so the order of that list is the priority.
+2. Otherwise a candidate that puts the data inside that projection's own
+   area of use, anywhere in the world (Web Mercator metres over Europe).
+
+Every guess is marked "assumed" with a note that names the projection used,
+so the viewer can say the location was adjusted. Only a file with no
+geotransform and no ground control points cannot be placed.
 
 This module only does arithmetic with pyproj, so the API, the conversion
 worker, and the tests all share it.
@@ -41,6 +51,9 @@ _LAT_MIN, _LAT_MAX = -90.5, 90.5
 # Share of the reprojected footprint that must fall inside the region.
 _REGION_FIT = 0.9
 _EDGE_POINTS = 21
+# Share of data on one surface (land or sea) above which a coastline match
+# counts as confirmed.
+CONFIRMED_SURFACE = 0.95
 
 
 @dataclass(frozen=True)
@@ -123,13 +136,40 @@ def _load_crs(value: Optional[str]):
         return None
 
 
+def _deg(value: float, pos: str, neg: str) -> str:
+    v = float(value)
+    text = f"{abs(v):g}"
+    return f"{text}°{pos if v >= 0 else neg}"
+
+
 def _crs_label(crs) -> str:
     try:
         epsg = crs.to_epsg(min_confidence=70)
     except Exception:
         epsg = None
-    name = getattr(crs, "name", "") or "unnamed CRS"
-    return f"{name} (EPSG:{epsg})" if epsg else name
+    name = getattr(crs, "name", "") or ""
+    if epsg:
+        return f"{name or 'unnamed CRS'} (EPSG:{epsg})"
+    if name and name.lower() != "unknown":
+        return name
+    # A projection given as a PROJ string has no name; describe it.
+    try:
+        import warnings
+
+        method = crs.coordinate_operation.method_name
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            params = crs.to_dict()
+        lon0, lat0 = params.get("lon_0"), params.get("lat_0")
+        datum = crs.ellipsoid.name if crs.ellipsoid else ""
+        where = (
+            f" centred on {_deg(lon0, 'E', 'W')}, {_deg(lat0, 'N', 'S')}"
+            if lon0 is not None and lat0 is not None
+            else ""
+        )
+        return f"{method}{where}" + (f" ({datum})" if datum else "")
+    except Exception:
+        return "a custom projection"
 
 
 def to_wgs84_bounds(
@@ -184,38 +224,149 @@ def _fitting_candidates(
     return fits
 
 
+def _area_of_use(crs) -> Optional[tuple[float, float, float, float]]:
+    area = getattr(crs, "area_of_use", None)
+    if area is None:
+        return None
+    box = (float(area.west), float(area.south), float(area.east), float(area.north))
+    if not all(math.isfinite(v) for v in box) or box[0] >= box[2]:
+        # Missing, or crossing the antimeridian: treat as the whole world.
+        return (-180.0, -90.0, 180.0, 90.0)
+    return box
+
+
+def _fits_own_area(code: str, bounds: tuple[float, float, float, float]):
+    """Lon/lat bounds when ``code`` puts the data inside its own area of use."""
+    crs = _load_crs(code)
+    if crs is None:
+        return None
+    lonlat = to_wgs84_bounds(crs, bounds)
+    if not _valid_lonlat(lonlat):
+        return None
+    area = _area_of_use(crs) or (-180.0, -90.0, 180.0, 90.0)
+    return lonlat if _overlap_share(lonlat, area) >= _REGION_FIT else None
+
+
+def _assumed(code: str, lonlat, problem: str, why: str, tried) -> GeorefDecision:
+    label = _crs_label(_load_crs(code))
+    return GeorefDecision(
+        status=GEOREF_ASSUMED,
+        assign_crs=code,
+        note=(
+            f"{problem} The map assumes {label}, {why}. Check the location "
+            "before relying on it; the downloaded file is unchanged."
+        ),
+        wgs84_bounds=lonlat,
+        candidates_tried=tuple(tried),
+    )
+
+
+def _pct(share: float) -> str:
+    return f"{share * 100:.0f} per cent"
+
+
+def _by_coastline(
+    bounds: tuple[float, float, float, float],
+    candidates: Sequence[str],
+    region: tuple[float, float, float, float],
+    problem: str,
+    footprint,
+    tried: tuple[str, ...],
+) -> Optional[GeorefDecision]:
+    """Pick the candidate that lines the data's outline up with coastlines.
+
+    Candidates that place the data in the expected region are scored first;
+    when none of them fits well, every candidate that places it inside its
+    own area of use is scored too. Returns None when nothing can be scored.
+    """
+    scored = []
+    for code, lonlat in _fitting_candidates(bounds, candidates, region):
+        fit = footprint.fit(code)
+        if fit is not None:
+            scored.append((fit, code, lonlat))
+    if not scored or max(f.surface for f, _, _ in scored) < CONFIRMED_SURFACE:
+        seen = {code for _, code, _ in scored}
+        for code in candidates:
+            if code in seen:
+                continue
+            lonlat = _fits_own_area(code, bounds)
+            if lonlat is None:
+                continue
+            fit = footprint.fit(code)
+            if fit is not None:
+                scored.append((fit, code, lonlat))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: item[0].score, reverse=True)
+    fit, code, lonlat = scored[0]
+    label = _crs_label(_load_crs(code))
+    surface = "land" if fit.on_land else "sea"
+    if fit.surface >= CONFIRMED_SURFACE:
+        why = (
+            f"the projection that lines the data up best with real coastlines "
+            f"({_pct(fit.surface)} of it falls on {surface})"
+        )
+    else:
+        why = (
+            f"the closest of the common projections, though it does not line the "
+            f"data up well with real coastlines (only {_pct(fit.surface)} of it "
+            f"falls on {surface}), so the location is uncertain"
+        )
+    decision = _assumed(code, lonlat, problem, why, tried)
+    logger.info(
+        "Coastline check chose %s: %s",
+        code,
+        ", ".join(f"{c} {f.score:.3f}/{f.surface:.3f}" for f, c, _ in scored[:5]),
+    )
+    return decision
+
+
 def _guess(
     bounds: tuple[float, float, float, float],
     candidates: Sequence[str],
     region: tuple[float, float, float, float],
     problem: str,
+    footprint=None,
 ) -> GeorefDecision:
+    """Place the raster with the most likely candidate projection.
+
+    With a ``footprint`` (see ``services.raster_footprint``) whose data has an
+    outline, the candidate that best matches real coastlines wins. Without
+    one, the configured order decides.
+    """
     tried = tuple(candidates)
+    if footprint is not None and getattr(footprint, "has_outline", False):
+        decision = _by_coastline(bounds, candidates, region, problem, footprint, tried)
+        if decision is not None:
+            return decision
     fits = _fitting_candidates(bounds, candidates, region)
     if len(fits) == 1:
         code, lonlat = fits[0]
-        label = _crs_label(_load_crs(code))
-        return GeorefDecision(
-            status=GEOREF_ASSUMED,
-            assign_crs=code,
-            note=(
-                f"{problem} The map assumes {label}, the only common projection "
-                "that places the data in the expected region. Check the location "
-                "before relying on it; the downloaded file is unchanged."
-            ),
-            wgs84_bounds=lonlat,
-            candidates_tried=tried,
-        )
+        why = "the only common projection that places the data in the expected region"
+        return _assumed(code, lonlat, problem, why, tried)
     if fits:
-        names = ", ".join(code for code, _ in fits)
-        reason = f"Several projections fit ({names}), so the location cannot be chosen safely."
-    else:
-        reason = "None of the common projections places it in the expected region."
+        code, lonlat = fits[0]
+        others = ", ".join(c for c, _ in fits[1:])
+        why = (
+            "the first of several common projections that place the data in the "
+            f"expected region (the others are {others}). If the data looks shifted, "
+            "the file needs one of the others"
+        )
+        return _assumed(code, lonlat, problem, why, tried)
+    for code in candidates:
+        lonlat = _fits_own_area(code, bounds)
+        if lonlat is not None:
+            why = (
+                "which places the data inside that projection's own area of use, "
+                "outside the region this portal expects"
+            )
+            return _assumed(code, lonlat, problem, why, tried)
     return GeorefDecision(
         status=GEOREF_UNPLACEABLE,
         note=(
-            f"{problem} {reason} Download the file to open it in GIS software, "
-            "or re-upload it with the correct coordinate reference system."
+            f"{problem} None of the common projections places it anywhere on Earth, "
+            "so it is shown as an image without a map. Re-upload it with the "
+            "correct coordinate reference system to see it on the map."
         ),
         candidates_tried=tried,
     )
@@ -225,8 +376,12 @@ def assess(
     info: RasterGeoref,
     candidates: Sequence[str],
     region: tuple[float, float, float, float],
+    footprint=None,
 ) -> GeorefDecision:
-    """Return how the raster should be placed on the map."""
+    """Return how the raster should be placed on the map.
+
+    ``footprint`` (optional) lets a guess be checked against coastlines.
+    """
     bounds = native_bounds(info.geotransform, info.width, info.height) if info.geotransform else None
 
     if bounds is None:
@@ -267,6 +422,7 @@ def assess(
             region,
             "The file has no coordinate reference system and its coordinates are not "
             "longitude and latitude.",
+            footprint,
         )
 
     if crs.is_geographic:
@@ -278,6 +434,7 @@ def assess(
             region,
             f"The file is labelled {_crs_label(crs)}, which uses degrees, but its "
             "coordinates are in metres.",
+            footprint,
         )
 
     lonlat = to_wgs84_bounds(crs, bounds)
@@ -300,13 +457,13 @@ def assess(
             ),
             wgs84_bounds=bounds,
         )
-    return GeorefDecision(
-        status=GEOREF_UNPLACEABLE,
-        note=(
-            f"The file's coordinates cannot be converted from {_crs_label(crs)} to "
-            "longitude and latitude. Download the file to open it in GIS software, "
-            "or re-upload it with the correct coordinate reference system."
-        ),
+    own = _crs_label(crs)
+    return _guess(
+        bounds,
+        [c for c in candidates if _crs_label(_load_crs(c)) != own],
+        region,
+        f"The file is labelled {own}, but its coordinates do not fit that projection.",
+        footprint,
     )
 
 
