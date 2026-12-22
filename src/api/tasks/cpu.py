@@ -42,8 +42,9 @@ def _convert_raster(session, row, native, bucket: str) -> dict:
     from services.cog_check import is_s3_object_cog, rio_cog_validate
     from services.conversion import ConversionError, _run, convert_cog, identify_cog
     from services.formats import STATUS_AVAILABLE, mime_for_cloud_format
+    from services.raster_footprint import LazyFootprint, footprint_from_dataset
     from services.raster_georef import GEOREF_UNPLACEABLE, parse_candidates, parse_region
-    from services.raster_inspect import gdalinfo_json, plan_raster, verify_output
+    from services.raster_inspect import GDAL_HTTP_ENV, gdalinfo_json, plan_raster, verify_output
 
     candidates = parse_candidates(settings.RASTER_CRS_CANDIDATES)
     region = parse_region(settings.RASTER_EXPECTED_REGION)
@@ -104,7 +105,24 @@ def _convert_raster(session, row, native, bucket: str) -> dict:
                     return verdict
             return is_s3_object_cog(client, bucket, key)
 
-        plan = plan_raster(doc, structural_cog, candidates, region)
+        def read_footprint():
+            # A small overview is enough; a COG serves it from its overviews.
+            nonlocal downloaded
+            if downloaded:
+                return footprint_from_dataset(str(src))
+            if url:
+                import rasterio
+
+                with rasterio.Env(**GDAL_HTTP_ENV):
+                    found = footprint_from_dataset(f"/vsicurl/{url}")
+                if found is not None:
+                    return found
+            _download(bucket, key, src)
+            downloaded = True
+            return footprint_from_dataset(str(src))
+
+        footprint = LazyFootprint(read_footprint)
+        plan = plan_raster(doc, structural_cog, candidates, region, footprint)
         logger.info(
             "Raster %s: georef=%s reuse_native=%s assign_crs=%s gcps=%s",
             key,
@@ -144,28 +162,125 @@ def _convert_raster(session, row, native, bucket: str) -> dict:
 
 
 def _convert_geopackage(session, row, native, bucket: str) -> dict:
-    """Raster GeoPackage becomes a COG. Vector GeoPackage becomes FlatGeobuf."""
+    """Convert a GeoPackage for the map preview, one file per layer.
+
+    Every vector layer becomes FlatGeobuf (PMTiles above the feature limit)
+    and every raster table a COG, so the preview can switch each layer on
+    and off. They are listed in ``row.layers`` in the file's order, vectors
+    first; ``file_key`` and ``format`` describe the first layer. A layer that
+    fails is left out and named in the preview.
+
+    A GeoPackage holding a single raster table and nothing else takes the
+    ordinary raster path, with its georeferencing checks.
+    """
     from datetime import datetime, timezone
 
-    from services.conversion import convert_vector, source_has_raster
-    from services.formats import STATUS_AVAILABLE, mime_for_cloud_format
+    from services.conversion import (
+        ConversionError,
+        convert_cog,
+        convert_vector_layer,
+        geopackage_raster_tables,
+        list_vector_layers,
+    )
+    from services.formats import (
+        MAX_PREVIEW_LAYERS,
+        STATUS_AVAILABLE,
+        mime_for_cloud_format,
+    )
 
     suffix = Path(native.file_key).suffix or ".gpkg"
     with tempfile.TemporaryDirectory(prefix="gpkg-") as tmp:
-        src = Path(tmp) / f"native{suffix}"
+        work = Path(tmp)
+        src = work / f"native{suffix}"
         _download(bucket, native.file_key, src)
-        if source_has_raster(src, 180):
+        vectors = list_vector_layers(src, 180)
+        rasters = geopackage_raster_tables(src, 180)
+
+        if not vectors and not rasters:
+            raise ConversionError(
+                "This GeoPackage has no layers that can be drawn on a map."
+            )
+        if not vectors and len(rasters) == 1:
             return _convert_raster(session, row, native, bucket)
-        out_path, out_fmt = convert_vector(src, Path(tmp) / "out", timeout=1700)
-        dest_key = f"converted/{native.file_id}/{row.cloud_file_id}{out_path.suffix}"
-        _upload(bucket, dest_key, out_path, mime_for_cloud_format(out_fmt))
+
+        planned = [("vector", layer) for layer in vectors] + [
+            ("raster", table) for table in rasters
+        ]
+        shown = planned[:MAX_PREVIEW_LAYERS]
+        converted: list[dict] = []
+        failed: list[str] = []
+        prefix = f"converted/{native.file_id}/{row.cloud_file_id}"
+        try:
+            for i, (kind, item) in enumerate(shown, start=1):
+                if kind == "vector":
+                    name = item.name
+                    try:
+                        out, fmt, count = convert_vector_layer(
+                            src, item, work / "out" / f"layer-{i}", timeout=1700
+                        )
+                    except ConversionError as exc:
+                        logger.warning(
+                            "GeoPackage layer %r of %s was not converted: %s",
+                            name, native.file_id, exc,
+                        )
+                        failed.append(name)
+                        continue
+                    entry = {
+                        "kind": "vector",
+                        "feature_count": count,
+                        "geometry_type": item.geometry_type,
+                    }
+                else:
+                    name, gdal_name = item
+                    try:
+                        out = convert_cog(
+                            Path(gdal_name), work / "out" / f"layer-{i}.tif", timeout=1700
+                        )
+                    except ConversionError as exc:
+                        logger.warning(
+                            "GeoPackage raster %r of %s was not converted: %s",
+                            name, native.file_id, exc,
+                        )
+                        failed.append(name)
+                        continue
+                    fmt = "cog"
+                    entry = {"kind": "raster", "feature_count": None, "geometry_type": None}
+                key = f"{prefix}/layer-{i}{out.suffix}"
+                _upload(bucket, key, out, mime_for_cloud_format(fmt))
+                converted.append({"name": name, "key": key, "format": fmt, **entry})
+        except Exception:
+            # Do not leave half a set of layer files behind.
+            client = get_s3_client()
+            for layer in converted:
+                try:
+                    client.delete_object(Bucket=bucket, Key=layer["key"])
+                except Exception:
+                    logger.warning("Could not delete partial layer %s", layer["key"])
+            raise
+        if not converted:
+            raise ConversionError("No layer of this GeoPackage could be converted.")
+
+        first = converted[0]
         row.bucket = bucket
-        row.file_key = dest_key
-        row.format = out_fmt
+        row.file_key = first["key"]
+        row.format = first["format"]
+        row.layers = {
+            "layers": converted,
+            "rasters_not_shown": 0,
+            "layers_not_shown": failed + [
+                (item.name if kind == "vector" else item[0])
+                for kind, item in planned[MAX_PREVIEW_LAYERS:]
+            ],
+        }
         row.status = STATUS_AVAILABLE
         row.last_accessed = datetime.now(timezone.utc)
         session.commit()
-        return {"ok": True, "key": dest_key, "format": out_fmt}
+        return {
+            "ok": True,
+            "key": first["key"],
+            "format": first["format"],
+            "layers": len(converted),
+        }
 
 
 @celery_app.task(
@@ -359,17 +474,17 @@ def purge_expired_converted_files() -> dict:
         )
         from models.file import File
 
+        from services.formats import derived_keys
+
         client = get_s3_client()
         for row in rows:
             native = session.get(File, row.native_file_id)
-            shares_native_key = (
-                native is not None and row.file_key and row.file_key == native.file_key
-            )
-            if not shares_native_key and row.file_key:
+            native_key = native.file_key if native is not None else None
+            for key in derived_keys(row.file_key, row.layers, native_key):
                 try:
-                    client.delete_object(Bucket=row.bucket, Key=row.file_key)
+                    client.delete_object(Bucket=row.bucket, Key=key)
                 except Exception:
-                    logger.warning("Failed to delete expired converted key %s", row.file_key)
+                    logger.warning("Failed to delete expired converted key %s", key)
             row.status = STATUS_REMOVED
             removed += 1
         session.commit()
