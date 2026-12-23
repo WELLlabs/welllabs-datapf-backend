@@ -201,9 +201,9 @@ async def _compute_privileges(
         "delete_file": has_perm and files_count > 1,
         "approval": has_approval,
         "manage_owners": manage_owners,
-        # Owners, organisation admins and superusers: the same people who
-        # can manage owners. The log shows who viewed and changed what.
-        "view_activity": manage_owners,
+        # Any signed-in user. Anonymous visitors and API-key-only callers
+        # do not get the log; the activity endpoints require a session.
+        "view_activity": current_user is not None,
         # Remove the cloud-optimised copies the platform made of files.
         "delete_cloud_native": manage_owners,
     }
@@ -1393,7 +1393,13 @@ async def dataset_info(
 async def _activity_dataset(
     dataset_id: UUID, user: User, controller: "DatasetController"
 ) -> Dataset:
-    """The dataset, if ``user`` may read its activity log."""
+    """The dataset, if ``user`` may read its activity log.
+
+    Any signed-in user who can open the dataset may read the log. The same
+    visibility rules as ``/dataset_info`` apply: private and restricted
+    datasets stay hidden, and a pending dataset is only visible to people
+    who can review it.
+    """
     service = controller.dataset_service
     result = await service.session.execute(
         select(Dataset).where(Dataset.dataset_id == dataset_id)
@@ -1403,11 +1409,31 @@ async def _activity_dataset(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found"
         )
-    if not await service._can_manage_owners(user, dataset):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to view this dataset's activity.",
+    denied = HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You do not have permission to view this dataset's activity.",
+    )
+    if not await service.viewer_can_see(dataset, user):
+        raise denied
+    if dataset.availability != 0 and not user.is_superuser:
+        if not bool(user.verified and user.is_verified):
+            raise denied
+    if not dataset.approved:
+        user_service = controller.user_service
+        is_creator = await user_service.check_if_dataset_creator_by_id(
+            user.id, dataset_id
         )
+        is_owner = await service.is_dataset_owner(user.id, dataset_id)
+        belongs_to_dataset_org = (
+            await user_service.check_user_belongs_to_dataset_organization_by_id(
+                user.id, dataset_id
+            )
+        )
+        has_high_role = await user_service.check_if_high_role_by_id(user.id)
+        if not (
+            is_creator or is_owner or (belongs_to_dataset_org and has_high_role)
+        ):
+            raise denied
     return dataset
 
 
@@ -1448,7 +1474,7 @@ async def dataset_activity(
     """
     Activity log for a dataset: who did what, when, and to which item.
 
-    Visible to dataset owners, organisation admins and superusers.
+    Visible to any signed-in user who can open the dataset.
     Reads events stored in the audit_logs table by the audit middleware.
     """
     await _activity_dataset(dataset_id, user, controller)
