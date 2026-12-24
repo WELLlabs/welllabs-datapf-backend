@@ -47,7 +47,9 @@ compose pull --quiet --ignore-buildable \
 
 log "Building application images."
 
-compose build \
+# Both backend slots share one image, so build it once (via backend-blue).
+# Building both slots in parallel fails with "image ... already exists".
+compose build backend-blue email-worker \
   || fail "Docker image build failed."
 
 # --------------------------------------------------
