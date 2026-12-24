@@ -8,34 +8,48 @@
 # (scripts/common.sh sets COMPOSE_PROFILES from it):
 #   localdb  PostgreSQL container (dev). Prod leaves it off and uses RDS.
 #   Dev: ENVIRONMENT=dev -> localdb on    Prod: ENVIRONMENT=prod -> off
+#
+# Zero-downtime releases: the backend runs in two slots (blue 8000, green 8002)
+# built from the same image. scripts/application_start.sh starts the new
+# release in the idle slot, waits for /health, points Nginx at it, then stops
+# the old slot. Only one slot runs outside a deployment.
+
+x-backend: &backend
+  build:
+    context: ./src/api
+    dockerfile: Dockerfile.api
+  # One image for both slots, so a release is built once.
+  image: data-platform-backend:latest
+  env_file:
+    - ./.env
+  networks:
+    - appnet
+  depends_on:
+    redis:
+      condition: service_healthy
+    email-worker:
+      condition: service_healthy
+    typesense:
+      condition: service_started
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
 
 services:
-  backend:
-    build:
-      context: ./src/api
-      dockerfile: Dockerfile.api
-    #expose:
-    # Loopback only: the host Nginx is the single entry point.
+  # Loopback only: the host Nginx is the single entry point.
+  backend-blue:
+    <<: *backend
     ports:
       - "127.0.0.1:8000:8000"
-    env_file:
-      - ./.env
-    networks:
-      - appnet
-    depends_on:
-      redis:
-        condition: service_healthy
-      email-worker:
-        condition: service_healthy
-      typesense:
-        condition: service_started
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
+
+  backend-green:
+    <<: *backend
+    ports:
+      - "127.0.0.1:8002:8000"
 
   redis:
     image: redis:latest
