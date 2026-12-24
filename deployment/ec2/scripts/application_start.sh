@@ -28,9 +28,12 @@ log "Live slot: $old_slot. Deploying to: $new_slot (127.0.0.1:$new_port)."
 # --------------------------------------------------
 # 2. Supporting services (recreated only if their image or config changed)
 # --------------------------------------------------
-support=(redis typesense email-worker titiler)
-if is_dev; then support+=(db); fi
-compose up -d --wait "${support[@]}" || fail "Supporting services did not become healthy."
+# Wait only for what the backend needs healthy (same as its depends_on).
+# typesense is "started" only: its curl healthcheck never passes in that image.
+must_be_healthy=(redis email-worker)
+if is_dev; then must_be_healthy+=(db); fi
+compose up -d typesense titiler || fail "Could not start typesense/titiler."
+compose up -d --wait "${must_be_healthy[@]}" || fail "Supporting services did not become healthy."
 
 # --------------------------------------------------
 # 3. New backend in the idle slot
