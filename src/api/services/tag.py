@@ -42,12 +42,12 @@ class TagService:
         viewer: Optional[User] = None,
     ) -> list[dict[str, Any]]:
         needle = (q or "").strip()
-        if not needle:
-            return await self._suggest_used_tags(viewer, limit)
-        suggestions = await typesense_suggest_tags(q, limit=limit)
-        if suggestions is not None:
-            return suggestions
-        return await self._suggest_from_postgres(q, limit)
+        if needle:
+            suggestions = await typesense_suggest_tags(q, limit=limit)
+            if suggestions:
+                return suggestions
+        # Vocabulary tags, including unused prepopulated ones, with their topics.
+        return await self._suggest_from_postgres(needle, limit)
 
     async def _suggest_used_tags(
         self, viewer: Optional[User], limit: int
@@ -87,11 +87,14 @@ class TagService:
     async def _suggest_from_postgres(
         self, q: str, limit: int
     ) -> list[dict[str, Any]]:
-        query = select(Tag).order_by(Tag.tag_name)
+        query = select(Tag).order_by(Tag.topic, Tag.tag_name)
         needle = (q or "").strip().lower()
         if needle:
             like = f"%{needle}%"
-            query = query.where(func.lower(Tag.tag_name).like(like))
+            query = query.where(
+                func.lower(Tag.tag_name).like(like)
+                | func.lower(Tag.topic).like(like)
+            )
         query = query.limit(min(max(1, limit), 50))
         result = await self.session.execute(query)
         tags = list(result.scalars().all())

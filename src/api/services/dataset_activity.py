@@ -88,6 +88,23 @@ _EVENTS_FROM = """
             a.dataset_id::text,
             a.query_params::jsonb ->> 'dataset_id'
           ) = :dataset_id
+      AND (
+            ev.ord IS NULL
+            OR NOT EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(
+                    CASE
+                        WHEN jsonb_typeof(a.extra_metadata::jsonb -> 'events') = 'array'
+                        THEN a.extra_metadata::jsonb -> 'events'
+                        ELSE '[]'::jsonb
+                    END
+                ) WITH ORDINALITY AS prev(value, ord)
+                WHERE prev.ord < ev.ord
+                  AND prev.value ->> 'action' IS NOT DISTINCT FROM ev.value ->> 'action'
+                  AND prev.value ->> 'target_id' IS NOT DISTINCT FROM ev.value ->> 'target_id'
+                  AND prev.value ->> 'target_name' IS NOT DISTINCT FROM ev.value ->> 'target_name'
+            )
+          )
 """
 # Text search covers the item name, the signed-in actor's email, and the
 # details given on the public download form.

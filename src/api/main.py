@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import sys
@@ -41,6 +42,57 @@ def _get_log_level() -> int:
     }
     # Return mapped level or default to INFO if invalid
     return level_map.get(log_level_str, logging.INFO)
+
+
+async def _ensure_tag_vocabulary() -> None:
+    """Load the prepopulated tag list when the tags table is empty, then index it."""
+    from sqlalchemy import func, select
+
+    from db.session import SessionLocal
+    from models.tag import Tag
+    from scripts.load_tag_vocabulary import index_postgres_tags, upsert_from_jsonl
+    from scripts.load_tag_vocabulary import _default_data_path
+
+    async with SessionLocal() as session:
+        count = await session.scalar(select(func.count()).select_from(Tag))
+    if not count:
+        data_path = _default_data_path()
+        if data_path.is_file():
+            await upsert_from_jsonl(data_path)
+    await index_postgres_tags()
+
+
+async def _reindex_datasets_if_incomplete() -> None:
+    """Rebuild search documents when Typesense is missing datasets."""
+    from sqlalchemy import func, select
+
+    from db.session import SessionLocal
+    from models.dataset import Dataset
+    from models.file import File
+    from services.typesense_index import (
+        reindex_all_datasets,
+        typesense_dataset_document_count,
+    )
+
+    log = logging.getLogger(__name__)
+    try:
+        indexed = await typesense_dataset_document_count()
+        if indexed is None:
+            return
+        async with SessionLocal() as session:
+            datasets = await session.scalar(select(func.count()).select_from(Dataset))
+            files = await session.scalar(select(func.count()).select_from(File))
+        expected = int(datasets or 0) + int(files or 0)
+        if expected and indexed >= expected:
+            return
+        log.info(
+            "Typesense has %s of %s search documents; rebuilding the search index",
+            indexed,
+            expected,
+        )
+        await reindex_all_datasets()
+    except Exception:
+        log.exception("Typesense dataset reindex failed")
 
 
 def create_app() -> FastAPI:
@@ -96,6 +148,10 @@ def create_app() -> FastAPI:
 
         await ensure_collection()
         await ensure_tags_collection()
+        await _ensure_tag_vocabulary()
+        app.state.typesense_reindex_task = asyncio.create_task(
+            _reindex_datasets_if_incomplete()
+        )
 
     @app.on_event("startup")
     async def _ensure_audit_schema() -> None:

@@ -51,6 +51,7 @@ def test_no_filters_mean_no_extra_conditions():
     sql = str(_statements(ActivityFilters(), params)[0])
     assert ":actor_id" not in sql and ":q" not in sql and ":actions" not in sql
     assert set(params) == {"dataset_id"}
+    assert "prev.ord < ev.ord" in sql
 
 
 def test_like_escapes_wildcards():

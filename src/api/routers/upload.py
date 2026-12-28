@@ -149,6 +149,7 @@ ALLOWED_PERMISSIONS = [
     "CC BY-NC-SA: Attribution-NonCommercial-ShareAlike",
     "CC BY-ND: Attribution-NoDerivatives",
     "CC BY-NC-ND: Attribution-NonCommercial-NoDerivatives",
+    "GODL: Government Open Data License",
 ]
 
 

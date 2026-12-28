@@ -104,6 +104,8 @@ class SearchService:
             total_raw = await self.redis.get(total_key)
             if total_raw is None:
                 return None
+            if not await self.redis.exists(cache_key):
+                return None
             total = int(total_raw)
             start = offset
             end = offset + limit - 1
@@ -136,6 +138,7 @@ class SearchService:
                 pipe.zadd(cache_key, {item.model_dump_json(): item.score})
             pipe.set(total_key, str(total), ex=ttl)
             pipe.expire(cache_key, ttl)
+            pipe.expire(total_key, ttl)
             await pipe.execute()
         except Exception as e:
             self.logger.warning("Redis cache write failed: %s", e)
