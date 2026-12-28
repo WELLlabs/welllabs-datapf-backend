@@ -38,6 +38,13 @@ def test_record_inside_a_request_collects_events():
             changed=["title", ""],
         )
         record_audit_event("ignored", dataset_id=None, target_type="file")
+        record_audit_event(
+            "file.updated",
+            dataset_id=DATASET_ID,
+            target_type="file",
+            target_id=FILE_ID,
+            target_name="rainfall.csv",
+        )
         events = current_events()
     finally:
         reset_events(token)

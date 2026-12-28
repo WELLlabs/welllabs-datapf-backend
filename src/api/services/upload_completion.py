@@ -261,13 +261,6 @@ async def complete_upload_job(
                     target_name=str(ev["title"]),
                 )
                 dataset_ids_to_invalidate.add(ds_id)
-                record_audit_event(
-                    "dataset.created",
-                    dataset_id=ds_id,
-                    target_type="dataset",
-                    target_id=ds_id,
-                    target_name=str(ev["title"]),
-                )
                 if not appr:
                     q = await session.execute(
                         select(User).where(
@@ -388,13 +381,6 @@ async def complete_upload_job(
                 target_name=str(ev["file_title"]),
             )
             dataset_ids_to_invalidate.add(ds_uuid)
-            record_audit_event(
-                "file.added",
-                dataset_id=ds_uuid,
-                target_type="file",
-                target_id=fid,
-                target_name=str(ev["file_title"]),
-            )
         except HTTPException:
             await session.rollback()
             raise

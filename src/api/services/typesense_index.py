@@ -302,7 +302,7 @@ async def typesense_suggest_tags(
     name = tags_collection_name()
     params = {
         "q": (q or "").strip() or "*",
-        "query_by": "tag,label",
+        "query_by": "tag,label,topic",
         "per_page": min(max(1, limit), 50),
         "facet_by": "topic",
         "prefix": "true",
@@ -345,7 +345,7 @@ async def _upsert(doc: dict[str, Any]) -> None:
         return
     name = settings.TYPESENSE_COLLECTION
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             resp = await client.post(
                 f"{_base_url()}/collections/{name}/documents",
                 headers=_headers(),
@@ -484,6 +484,69 @@ def _grouped_or_flat_hits(data: dict[str, Any]) -> list[dict[str, Any]]:
     return hits
 
 
+async def typesense_dataset_level_count() -> Optional[int]:
+    """Return how many dataset-level documents Typesense has indexed."""
+    if not typesense_enabled():
+        return None
+    name = settings.TYPESENSE_COLLECTION
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/collections/{name}/documents/search",
+                headers=_headers(),
+                params={
+                    "q": "*",
+                    "query_by": "title",
+                    "filter_by": "file_id:=''",
+                    "per_page": 0,
+                },
+            )
+        if resp.status_code != 200:
+            return None
+        return int(resp.json().get("found") or 0)
+    except Exception:
+        logger.exception("Typesense dataset-level count failed")
+        return None
+
+
+async def typesense_dataset_document_count() -> Optional[int]:
+    """Return portal_search document count, or None if Typesense cannot be read."""
+    if not typesense_enabled():
+        return None
+    name = settings.TYPESENSE_COLLECTION
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"{_base_url()}/collections/{name}", headers=_headers()
+            )
+        if resp.status_code != 200:
+            return None
+        return int(resp.json().get("num_documents") or 0)
+    except Exception:
+        logger.exception("Typesense dataset collection lookup failed")
+        return None
+
+
+async def reindex_all_datasets() -> int:
+    """Index every dataset and its files into Typesense. Returns dataset count."""
+    from db.session import SessionLocal
+    from models.dataset import Dataset
+
+    if not typesense_enabled():
+        return 0
+    await ensure_collection()
+    indexed = 0
+    async with SessionLocal() as session:
+        result = await session.execute(select(Dataset.dataset_id))
+        ids = [row[0] for row in result.all()]
+        logger.info("Indexing %d datasets into Typesense", len(ids))
+        for dataset_id in ids:
+            await index_dataset(session, dataset_id)
+            indexed += 1
+    logger.info("Indexed %d datasets into Typesense", indexed)
+    return indexed
+
+
 def typesense_filter_by(user: Optional[User], organization_id: Optional[str]) -> str:
     parts = ["approved:true"]
     user = effective_viewer(user)
@@ -509,6 +572,40 @@ def typesense_filter_by(user: Optional[User], organization_id: Optional[str]) ->
     return " && ".join(parts)
 
 
+def typesense_search_filter_by(
+    user: Optional[User],
+    organization_id: Optional[str],
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+    tags: Optional[list[str]] = None,
+    topics: Optional[list[str]] = None,
+) -> str:
+    """Build the Typesense filter_by clause for dataset search."""
+    filter_by = typesense_filter_by(user, organization_id)
+    extra_filters: list[str] = []
+    if start_date is not None:
+        extra_filters.append(
+            f"(file_id:='' || temporal_to:>={int(start_date.timestamp())})"
+        )
+    if end_date is not None:
+        extra_filters.append(
+            f"(file_id:='' || temporal_from:<={int(end_date.timestamp())})"
+        )
+    if extra_filters:
+        filter_by += " && " + " && ".join(extra_filters)
+    safe_tags = [_safe_typesense_token(t) for t in (tags or []) if _safe_typesense_token(t)]
+    safe_topics = [
+        _safe_typesense_token(t) for t in (topics or []) if _safe_typesense_token(t)
+    ]
+    if safe_tags:
+        tag_clause = " || ".join(f"tags:=`{t}`" for t in safe_tags)
+        filter_by += f" && ({tag_clause})"
+    if safe_topics:
+        topic_clause = " || ".join(f"topics:=`{t}`" for t in safe_topics)
+        filter_by += f" && ({topic_clause})"
+    return filter_by
+
+
 async def typesense_search(
     *,
     query: str,
@@ -524,26 +621,15 @@ async def typesense_search(
     """Return (hits, total, tag_facets, topic_facets) or None if Typesense is unused/unavailable."""
     if not typesense_enabled():
         return None
-    filter_by = typesense_filter_by(user, organization_id)
-    extra_filters = []
-    if start_date is not None:
-        extra_filters.append(
-            f"(file_id:='' || temporal_to:>={int(start_date.timestamp())})"
+    doc_count = await typesense_dataset_document_count()
+    if doc_count == 0:
+        logger.warning(
+            "Typesense dataset collection is empty; falling back to Postgres search"
         )
-    if end_date is not None:
-        extra_filters.append(
-            f"(file_id:='' || temporal_from:<={int(end_date.timestamp())})"
-        )
-        if extra_filters:
-            filter_by += " && " + " && ".join(extra_filters)
-        safe_tags = [_safe_typesense_token(t) for t in (tags or []) if _safe_typesense_token(t)]
-        safe_topics = [_safe_typesense_token(t) for t in (topics or []) if _safe_typesense_token(t)]
-        if safe_tags:
-            tag_clause = " || ".join(f"tags:=`{t}`" for t in safe_tags)
-            filter_by += f" && ({tag_clause})"
-        if safe_topics:
-            topic_clause = " || ".join(f"topics:=`{t}`" for t in safe_topics)
-            filter_by += f" && ({topic_clause})"
+        return None
+    filter_by = typesense_search_filter_by(
+        user, organization_id, start_date, end_date, tags, topics
+    )
 
     keyword_by = "title,description,tags,topics,file_name"
     hybrid_by = f"{keyword_by},embedding"
@@ -577,6 +663,9 @@ async def typesense_search(
         params = dict(base_params)
         params["query_by"] = query_by
         params["query_by_weights"] = weights
+        if "embedding" in query_by:
+            # Drop weak semantic neighbours so unrelated queries return no hits.
+            params["vector_query"] = "embedding:([], distance_threshold:0.55)"
         if not grouped:
             params.pop("group_by", None)
             params.pop("group_limit", None)

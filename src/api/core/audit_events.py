@@ -95,4 +95,11 @@ def record_audit_event(
         }
         details["purpose"] = _long_text(requester.get("purpose"))
         event["requester"] = {k: v for k, v in details.items() if v}
+    if any(
+        existing.get("action") == event["action"]
+        and existing.get("target_id") == event["target_id"]
+        and existing.get("target_name") == event["target_name"]
+        for existing in events
+    ):
+        return
     events.append(event)
